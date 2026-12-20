@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-19
+
+### Security
+- `extract` and `extract_gz` no longer write outside the destination directory through symlink entries. Previously only entry names were checked for `..`, so an archive with a symlink pointing outside (absolute or relative), followed by an entry written through that link, could create or overwrite any file the process could write. Symlink targets must now resolve inside the destination, files are never written or directories created through an existing symlink, and regular files are opened with `O_NOFOLLOW`. Affects 0.2.0 through 0.5.0.
+- Hard link entries now raise `Error` instead of being extracted as empty files.
+
 ## [0.5.0] - 2026-04-28
 
 ### Added

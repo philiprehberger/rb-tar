@@ -187,30 +187,115 @@ module Philiprehberger
     def self.extract_from_io(io, to:, on_progress: nil)
       reader = Reader.new(io)
       index = 0
+      root = File.realpath(to)
 
       reader.each_entry do |entry|
-        dest = File.join(to, entry[:name])
+        name = entry[:name]
+        dest = File.join(root, name)
 
-        if dest.start_with?('..') || entry[:name].include?('..')
-          raise Error, "path traversal detected: #{entry[:name]}"
+        if dest.start_with?('..') || name.include?('..')
+          raise Error, "path traversal detected: #{name}"
         end
+
+        if entry[:typeflag] == '1'
+          raise Error, "hard link entries are not supported: #{name}"
+        end
+
+        symlink = entry[:typeflag] == '2'
+
+        # Never create directories or write through a symlink that is
+        # already on disk, whether it came from this archive or not.
+        reject_symlinks_in_path!(root, name, include_last: !symlink)
 
         dir = File.dirname(dest)
         FileUtils.mkdir_p(dir)
+        ensure_inside!(root, File.realpath(dir), name)
 
-        if entry[:typeflag] == '2'
-          # Symbolic link
-          File.symlink(entry[:linkname], dest) unless File.exist?(dest)
+        if symlink
+          unless File.exist?(dest) || File.symlink?(dest)
+            validate_link_target!(root, dir, entry[:linkname], name)
+            File.symlink(entry[:linkname], dest)
+          end
         else
-          File.binwrite(dest, entry[:content])
+          write_file_nofollow(dest, entry[:content])
           File.chmod(entry[:mode], dest) if entry[:mode].positive?
         end
 
         index += 1
-        on_progress&.call(entry[:name], index, nil)
+        on_progress&.call(name, index, nil)
       end
     end
     private_class_method :extract_from_io
+
+    NOFOLLOW_FLAG = File.const_defined?(:NOFOLLOW) ? File::NOFOLLOW : 0
+    private_constant :NOFOLLOW_FLAG
+
+    # Internal: raise if any existing component of +name+ under +root+ is a symlink.
+    def self.reject_symlinks_in_path!(root, name, include_last:)
+      parts = name.split('/').reject { |part| part.empty? || part == '.' }
+      parts = parts[0...-1] unless include_last
+      current = root
+      parts.each do |part|
+        current = File.join(current, part)
+        if File.symlink?(current)
+          raise Error, "refusing to extract through symlink: #{name}"
+        end
+      end
+    end
+    private_class_method :reject_symlinks_in_path!
+
+    # Internal: raise unless +path+ is +root+ or inside it.
+    def self.ensure_inside!(root, path, name)
+      return if path == root || path.start_with?(root.end_with?('/') ? root : "#{root}/")
+
+      raise Error, "path traversal detected: #{name}"
+    end
+    private_class_method :ensure_inside!
+
+    # Internal: raise unless a symlink created in +dir+ pointing at +linkname+
+    # resolves inside +root+. Existing components are resolved with realpath;
+    # ".." is only allowed from a directory that already exists, so a link
+    # cannot be made to escape later by symlinks extracted after it.
+    def self.validate_link_target!(root, dir, linkname, name)
+      if linkname.nil? || linkname.empty? || linkname.start_with?('/') || linkname.include?("\0")
+        raise Error, "unsafe symlink target: #{name} -> #{linkname}"
+      end
+
+      current = dir
+      exists = true
+      linkname.split('/').each do |part|
+        next if part.empty? || part == '.'
+
+        if part == '..'
+          raise Error, "unsafe symlink target: #{name} -> #{linkname}" unless exists
+
+          current = File.dirname(current)
+        else
+          current = File.join(current, part)
+          if exists && (File.exist?(current) || File.symlink?(current))
+            current = File.realpath(current) if File.exist?(current)
+          else
+            exists = false
+          end
+        end
+
+        begin
+          ensure_inside!(root, current, name)
+        rescue Error
+          raise Error, "unsafe symlink target: #{name} -> #{linkname}"
+        end
+      end
+    end
+    private_class_method :validate_link_target!
+
+    # Internal: write +content+ to +path+ without following a symlink at +path+.
+    def self.write_file_nofollow(path, content)
+      flags = File::WRONLY | File::CREAT | File::TRUNC | File::BINARY | NOFOLLOW_FLAG
+      File.open(path, flags, 0o644) { |file| file.write(content) }
+    rescue Errno::ELOOP
+      raise Error, "refusing to extract through symlink: #{path}"
+    end
+    private_class_method :write_file_nofollow
 
     # Check if a filename matches a set of glob patterns.
     #

@@ -219,6 +219,132 @@ RSpec.describe Philiprehberger::Tar do
     end
   end
 
+  describe '.extract with symlink entries' do
+    def build(dir, &block)
+      path = File.join(dir, 'evil.tar')
+      described_class.create(path, &block)
+      path
+    end
+
+    def with_dirs
+      Dir.mktmpdir do |dir|
+        out_dir = File.join(dir, 'out')
+        outside = File.join(dir, 'outside')
+        Dir.mkdir(out_dir)
+        Dir.mkdir(outside)
+        yield dir, out_dir, outside
+      end
+    end
+
+    it 'refuses a symlink with an absolute target' do
+      with_dirs do |dir, out_dir, outside|
+        tar_path = build(dir) do |t|
+          t.add_symlink('lnk', target: outside)
+          t.add_string('lnk/pwned.txt', 'pwned')
+        end
+
+        expect { described_class.extract(tar_path, to: out_dir) }
+          .to raise_error(Philiprehberger::Tar::Error, /unsafe symlink target/)
+        expect(Dir.children(outside)).to be_empty
+        expect(File.symlink?(File.join(out_dir, 'lnk'))).to be(false)
+      end
+    end
+
+    it 'refuses a symlink with a relative target that leaves the destination' do
+      with_dirs do |dir, out_dir, outside|
+        tar_path = build(dir) do |t|
+          t.add_symlink('lnk', target: '../outside')
+          t.add_string('lnk/pwned.txt', 'pwned')
+        end
+
+        expect { described_class.extract(tar_path, to: out_dir) }
+          .to raise_error(Philiprehberger::Tar::Error, /unsafe symlink target/)
+        expect(Dir.children(outside)).to be_empty
+      end
+    end
+
+    it 'does not overwrite an outside file through a symlink' do
+      with_dirs do |dir, out_dir, outside|
+        victim = File.join(outside, 'victim.txt')
+        File.write(victim, 'original')
+        tar_path = build(dir) do |t|
+          t.add_symlink('victim.txt', target: victim)
+          t.add_string('victim.txt', 'overwritten')
+        end
+
+        expect { described_class.extract(tar_path, to: out_dir) }
+          .to raise_error(Philiprehberger::Tar::Error)
+        expect(File.read(victim)).to eq('original')
+      end
+    end
+
+    it 'refuses to write through a symlink already present in the destination' do
+      with_dirs do |dir, out_dir, outside|
+        File.symlink(outside, File.join(out_dir, 'lnk'))
+        tar_path = build(dir) do |t|
+          t.add_string('lnk/pwned.txt', 'pwned')
+        end
+
+        expect { described_class.extract(tar_path, to: out_dir) }
+          .to raise_error(Philiprehberger::Tar::Error, /through symlink/)
+        expect(Dir.children(outside)).to be_empty
+      end
+    end
+
+    it 'refuses a chained symlink that escapes through an earlier link' do
+      with_dirs do |dir, out_dir, outside|
+        tar_path = build(dir) do |t|
+          t.add_string('a/b/keep.txt', 'x')
+          t.add_symlink('a/b/up', target: '../..')
+          t.add_symlink('esc', target: 'a/b/up/..')
+        end
+
+        expect { described_class.extract(tar_path, to: out_dir) }
+          .to raise_error(Philiprehberger::Tar::Error, /unsafe symlink target/)
+        expect(Dir.children(outside)).to be_empty
+      end
+    end
+
+    it 'refuses a symlink whose target climbs through a name that does not exist yet' do
+      with_dirs do |dir, out_dir, _outside|
+        tar_path = build(dir) do |t|
+          t.add_symlink('later', target: 'x/..')
+        end
+
+        expect { described_class.extract(tar_path, to: out_dir) }
+          .to raise_error(Philiprehberger::Tar::Error, /unsafe symlink target/)
+      end
+    end
+
+    it 'still extracts symlinks that stay inside the destination' do
+      with_dirs do |dir, out_dir, _outside|
+        tar_path = build(dir) do |t|
+          t.add_string('lib/real.txt', 'content')
+          t.add_symlink('link.txt', target: 'lib/real.txt')
+          t.add_string('bin/run', 'run')
+          t.add_symlink('bin/real.txt', target: '../lib/real.txt')
+        end
+
+        described_class.extract(tar_path, to: out_dir)
+        expect(File.readlink(File.join(out_dir, 'link.txt'))).to eq('lib/real.txt')
+        expect(File.read(File.join(out_dir, 'link.txt'))).to eq('content')
+        expect(File.read(File.join(out_dir, 'bin', 'real.txt'))).to eq('content')
+      end
+    end
+
+    it 'still refuses entry names containing ..' do
+      with_dirs do |dir, out_dir, outside|
+        tar_path = build(dir) do |t|
+          t.add_string('../outside/escaped.txt', 'x')
+        end
+
+        expect { described_class.extract(tar_path, to: out_dir) }
+          .to raise_error(Philiprehberger::Tar::Error, /path traversal detected/)
+        expect(Dir.children(outside)).to be_empty
+      end
+    end
+  end
+
   describe '.list' do
     it 'returns empty array for empty archive' do
       Dir.mktmpdir do |dir|
